@@ -1,0 +1,52 @@
+# This script allows you to schedule VM reboots in vCenter using PowerShell.
+# It is useful if you have many VMs.
+
+# Connect-VIServer -Server "vcenter.mydomain.local"
+
+$vmName   = "server_name"
+$taskName = "Reboot-$vmName"
+
+$vm  = Get-VM -Name $vmName -ErrorAction Stop
+$si  = Get-View -Id ServiceInstance
+$stm = Get-View -Id $si.Content.ScheduledTaskManager
+
+$action = New-Object VMware.Vim.MethodAction
+$action.Name = "RebootGuest"      # graceful reboot of the guest OS
+# $action.Name = "ResetVM_Task"   # forced reboot / hard reset
+
+# Weekly scheduler
+$scheduler = New-Object VMware.Vim.WeeklyTaskScheduler
+$scheduler.Interval  = 1          # every 1 week(s)
+$scheduler.Hour      = 5          # 05:00 UTC
+$scheduler.Minute    = 0
+$scheduler.sunday    = $true      # execution day
+
+# Optional: date from which the schedule becomes active
+# If you don’t set ActiveTime, the task becomes active as soon as it is created
+$scheduler.ActiveTime = [datetime]"2025-12-18T00:00:00Z"
+
+$spec = New-Object VMware.Vim.ScheduledTaskSpec
+$spec.Name         = $taskName
+$spec.Description  = "Weekly reboot of VM $vmName"
+$spec.Enabled      = $true
+$spec.Action       = $action
+$spec.Scheduler    = $scheduler
+$spec.Notification = ""
+
+try {
+    $scheduledTaskRef  = $stm.CreateScheduledTask($vm.ExtensionData.MoRef, $spec)
+    $scheduledTaskView = Get-View -Id ("{0}-{1}" -f $scheduledTaskRef.Type, $scheduledTaskRef.Value)
+
+    Write-Host "Scheduled task created successfully: $($scheduledTaskRef.Value)" -ForegroundColor Green
+
+    [PSCustomObject]@{
+        Name        = $scheduledTaskView.Info.Name
+        VM          = $vm.Name
+        Enabled     = $scheduledTaskView.Info.Enabled
+        State       = $scheduledTaskView.Info.State
+        NextRunTime = $scheduledTaskView.Info.NextRunTime
+    }
+}
+catch {
+    Write-Error "Error while creating the scheduled task: $($_.Exception.Message)"
+}
