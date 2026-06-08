@@ -1,0 +1,422 @@
+<#
+.SYNOPSIS
+    Clears only the email notification field from VMware vCenter scheduled VM reboot/reset tasks.
+
+.DESCRIPTION
+    This script scans VMware vCenter scheduled tasks attached directly to virtual machines.
+
+    It targets only scheduled tasks where:
+    - The action is RebootGuest or ResetVM_Task
+    - The scheduled task contains an email address in the Notification field
+
+    The script does NOT:
+    - Delete any virtual machine
+    - Delete any scheduled task
+    - Create any scheduled task
+    - Intentionally change the scheduled date, time, recurrence, or action
+
+    The script reconfigures the existing scheduled task by copying its current configuration
+    and clearing only the Notification field.
+
+.SAFETY
+    - Audit mode is the default behavior.
+    - The -Apply switch is required to perform changes.
+    - Supports -WhatIf.
+    - Requires manual confirmation unless -Force is used.
+    - Creates a CSV backup before modification.
+    - Verifies after modification that Scheduler and Action remain unchanged.
+    - Attempts rollback if an unexpected Scheduler or Action change is detected.
+
+.NOTES
+    Generated CSV backup files may contain real VM names and email addresses.
+    Do not commit generated backup files to a public repository.
+#>
+
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    # Optional vCenter server name or FQDN.
+    # If omitted, the script uses the current active PowerCLI session.
+    [string]$VCenter,
+
+    # One or more VM names.
+    # Example: -VMName "TEST-VM-01","TEST-VM-02"
+    [string[]]$VMName,
+
+    # Process all visible VMs in the connected vCenter.
+    [switch]$AllVMs,
+
+    # Required to make real changes.
+    # Without -Apply, the script only audits and reports.
+    [switch]$Apply,
+
+    # Skips the manual confirmation prompt.
+    # Use only after testing.
+    [switch]$Force,
+
+    # Safety window.
+    # If the scheduled task is due to run in less than this number of minutes,
+    # the task is skipped.
+    [int]$MinMinutesBeforeNextRun = 30,
+
+    # Limits the number of tasks processed.
+    # Useful for staged rollout testing.
+    [int]$Limit = 0,
+
+    # By default, emails are masked in console output.
+    # Use this switch only if you explicitly want to display full email addresses.
+    [switch]$ShowFullEmailInConsole,
+
+    # Backup file created before modification.
+    # This file may contain real VM names and email addresses.
+    [string]$BackupCsv = ".\Backup_VM_Reboot_EmailNotification_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+)
+
+Import-Module VMware.VimAutomation.Core -ErrorAction Stop
+
+$viServer = $null
+$connectedByScript = $false
+$powerCliParams = @{}
+
+if ($VCenter) {
+    $viServer = Connect-VIServer -Server $VCenter -ErrorAction Stop
+    $connectedByScript = $true
+    $powerCliParams = @{
+        Server = $viServer
+    }
+}
+
+try {
+    if ($AllVMs -and $VMName) {
+        throw "Use either -VMName or -AllVMs, not both."
+    }
+
+    if (-not $AllVMs -and (-not $VMName -or $VMName.Count -eq 0)) {
+        throw "Specify either -VMName or -AllVMs."
+    }
+
+    function Convert-ToStableString {
+        param(
+            [AllowNull()]
+            $Object
+        )
+
+        if ($null -eq $Object) {
+            return "<null>"
+        }
+
+        return [System.Management.Automation.PSSerializer]::Serialize($Object, 20)
+    }
+
+    function Mask-EmailString {
+        param(
+            [AllowNull()]
+            [string]$Text
+        )
+
+        if ([string]::IsNullOrWhiteSpace($Text)) {
+            return $Text
+        }
+
+        return ($Text -replace '(?i)([a-z0-9._%+-])([a-z0-9._%+-]*)(@[a-z0-9.-]+\.[a-z]{2,})', '$1***$3')
+    }
+
+    function New-ScheduledTaskSpecFromInfo {
+        param(
+            [Parameter(Mandatory = $true)]
+            $Info,
+
+            [AllowEmptyString()]
+            [string]$Notification
+        )
+
+        $spec = New-Object VMware.Vim.ScheduledTaskSpec
+
+        $spec.Name = $Info.Name
+
+        if ($null -eq $Info.Description) {
+            $spec.Description = ""
+        }
+        else {
+            $spec.Description = $Info.Description
+        }
+
+        $spec.Enabled = [bool]$Info.Enabled
+        $spec.Scheduler = $Info.Scheduler
+        $spec.Action = $Info.Action
+        $spec.Notification = $Notification
+
+        return $spec
+    }
+
+    $scheduledTaskManager = Get-View -Id "ScheduledTaskManager" @powerCliParams -ErrorAction Stop
+
+    $rebootActions = @(
+        "RebootGuest",
+        "ResetVM_Task"
+    )
+
+    $emailRegex = '(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
+
+    $vms = @()
+
+    if ($AllVMs) {
+        $vms = @(Get-VM @powerCliParams -ErrorAction Stop)
+    }
+    else {
+        foreach ($name in $VMName) {
+            $vms += @(Get-VM -Name $name @powerCliParams -ErrorAction Stop)
+        }
+
+        $vms = @($vms | Sort-Object -Property Id -Unique)
+    }
+
+    Write-Host "Searching for VM scheduled reboot/reset tasks with email notifications..." -ForegroundColor Cyan
+
+    $targets = foreach ($vm in $vms) {
+        $taskRefs = @(
+            $scheduledTaskManager.RetrieveEntityScheduledTask($vm.ExtensionData.MoRef)
+        )
+
+        foreach ($taskRef in $taskRefs) {
+            if ($null -eq $taskRef) {
+                continue
+            }
+
+            $taskId = "{0}-{1}" -f $taskRef.Type, $taskRef.Value
+            $task = Get-View -Id $taskId @powerCliParams -ErrorAction Stop
+
+            if ($null -eq $task.Info.Action) {
+                continue
+            }
+
+            if ($task.Info.Action -isnot [VMware.Vim.MethodAction]) {
+                continue
+            }
+
+            if ($task.Info.Action.Name -notin $rebootActions) {
+                continue
+            }
+
+            if ($task.Info.Notification -notmatch $emailRegex) {
+                continue
+            }
+
+            $isDirectlyAttachedToThisVm = (
+                $null -ne $task.Info.Entity -and
+                $task.Info.Entity.Type -eq $vm.ExtensionData.MoRef.Type -and
+                $task.Info.Entity.Value -eq $vm.ExtensionData.MoRef.Value
+            )
+
+            if (-not $isDirectlyAttachedToThisVm) {
+                continue
+            }
+
+            [PSCustomObject]@{
+                VM                = $vm.Name
+                VMId              = $vm.Id
+                TaskId            = $taskId
+                TaskName          = $task.Info.Name
+                Action            = $task.Info.Action.Name
+                EmailNotification = $task.Info.Notification
+                Enabled           = $task.Info.Enabled
+                State             = $task.Info.State
+                NextRunTime       = $task.Info.NextRunTime
+                PrevRunTime       = $task.Info.PrevRunTime
+                LastModifiedUser  = $task.Info.LastModifiedUser
+                LastModifiedTime  = $task.Info.LastModifiedTime
+            }
+        }
+    }
+
+    $targets = @($targets | Sort-Object -Property TaskId -Unique)
+
+    if ($Limit -gt 0) {
+        $targets = @($targets | Select-Object -First $Limit)
+    }
+
+    if ($targets.Count -eq 0) {
+        Write-Host "No eligible scheduled tasks were found." -ForegroundColor Yellow
+        return
+    }
+
+    Write-Host ""
+    Write-Host "Scheduled tasks selected for processing:" -ForegroundColor Green
+
+    $targets |
+        Select-Object `
+            VM,
+            TaskName,
+            Action,
+            @{
+                Name = "EmailNotification"
+                Expression = {
+                    if ($ShowFullEmailInConsole) {
+                        $_.EmailNotification
+                    }
+                    else {
+                        Mask-EmailString $_.EmailNotification
+                    }
+                }
+            },
+            Enabled,
+            NextRunTime |
+        Format-Table -AutoSize
+
+    $targets |
+        Export-Csv -Path $BackupCsv -NoTypeInformation -Encoding UTF8
+
+    Write-Host ""
+    Write-Host "Backup CSV created: $BackupCsv" -ForegroundColor Cyan
+    Write-Host "Do not commit this generated CSV file to a public repository." -ForegroundColor Yellow
+
+    if (-not $Apply) {
+        Write-Host ""
+        Write-Host "Audit mode only. No changes were made." -ForegroundColor Yellow
+        Write-Host "Run again with -Apply to clear the email notification field."
+        return
+    }
+
+    if (-not $Force) {
+        Write-Host ""
+        Write-Host "The script will clear only the Email Notification field on the tasks listed above." -ForegroundColor Yellow
+        Write-Host "It will not delete any VM and it will not delete any scheduled task." -ForegroundColor Yellow
+
+        $answer = Read-Host "Type CLEAR_EMAIL exactly to continue"
+
+        if ($answer -ne "CLEAR_EMAIL") {
+            Write-Host "Operation cancelled." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    $report = @()
+
+    foreach ($item in $targets) {
+        $task = Get-View -Id $item.TaskId @powerCliParams -ErrorAction Stop
+
+        if ($task.Info.Action -isnot [VMware.Vim.MethodAction]) {
+            Write-Warning "Skipped: $($item.VM) / $($item.TaskName): action is no longer a MethodAction."
+            continue
+        }
+
+        if ($task.Info.Action.Name -notin $rebootActions) {
+            Write-Warning "Skipped: $($item.VM) / $($item.TaskName): action is no longer a reboot/reset action."
+            continue
+        }
+
+        if ($task.Info.Notification -notmatch $emailRegex) {
+            Write-Warning "Skipped: $($item.VM) / $($item.TaskName): email notification is no longer present."
+            continue
+        }
+
+        if ($null -ne $task.Info.NextRunTime) {
+            $minutesBeforeRun = ([datetime]$task.Info.NextRunTime - (Get-Date)).TotalMinutes
+
+            if ($minutesBeforeRun -lt $MinMinutesBeforeNextRun) {
+                Write-Warning "Skipped for safety: $($item.VM) / $($item.TaskName): task execution is too close, in $([math]::Round($minutesBeforeRun, 1)) minutes."
+                continue
+            }
+        }
+
+        $beforeInfo = $task.Info
+
+        $beforeSpec = New-ScheduledTaskSpecFromInfo `
+            -Info $beforeInfo `
+            -Notification $beforeInfo.Notification
+
+        $newSpec = New-ScheduledTaskSpecFromInfo `
+            -Info $beforeInfo `
+            -Notification ""
+
+        $beforeScheduler = Convert-ToStableString $beforeInfo.Scheduler
+        $beforeAction = Convert-ToStableString $beforeInfo.Action
+        $beforeNextRunTime = $beforeInfo.NextRunTime
+        $beforeEmail = $beforeInfo.Notification
+
+        $targetText = "$($item.VM) / $($item.TaskName) / $($item.Action)"
+
+        if (-not $PSCmdlet.ShouldProcess($targetText, "Clear only the Email Notification field")) {
+            continue
+        }
+
+        try {
+            $task.ReconfigureScheduledTask($newSpec)
+
+            $after = Get-View -Id $item.TaskId @powerCliParams -ErrorAction Stop
+
+            $afterScheduler = Convert-ToStableString $after.Info.Scheduler
+            $afterAction = Convert-ToStableString $after.Info.Action
+            $afterNextRunTime = $after.Info.NextRunTime
+
+            $schedulerIdentical = ($beforeScheduler -eq $afterScheduler)
+            $actionIdentical = ($beforeAction -eq $afterAction)
+            $enabledIdentical = ($beforeInfo.Enabled -eq $after.Info.Enabled)
+            $nameIdentical = ($beforeInfo.Name -eq $after.Info.Name)
+            $emailCleared = [string]::IsNullOrWhiteSpace($after.Info.Notification)
+
+            $rollbackAttempted = $false
+            $rollbackSucceeded = $false
+
+            if (-not $schedulerIdentical -or -not $actionIdentical -or -not $enabledIdentical -or -not $nameIdentical) {
+                $rollbackAttempted = $true
+
+                Write-Warning "Unexpected change detected on $targetText. Attempting rollback..."
+
+                try {
+                    $after.ReconfigureScheduledTask($beforeSpec)
+                    $rollbackSucceeded = $true
+                    Write-Warning "Rollback completed for $targetText."
+                }
+                catch {
+                    Write-Warning "Rollback failed for $targetText: $($_.Exception.Message)"
+                }
+            }
+
+            $final = Get-View -Id $item.TaskId @powerCliParams -ErrorAction Stop
+
+            $finalScheduler = Convert-ToStableString $final.Info.Scheduler
+            $finalAction = Convert-ToStableString $final.Info.Action
+
+            $report += [PSCustomObject]@{
+                VM                         = $item.VM
+                TaskName                   = $item.TaskName
+                Action                     = $item.Action
+                OldEmailNotificationMasked = if ($ShowFullEmailInConsole) { $beforeEmail } else { Mask-EmailString $beforeEmail }
+                NewEmailNotificationMasked = if ($ShowFullEmailInConsole) { $final.Info.Notification } else { Mask-EmailString $final.Info.Notification }
+                EmailCleared               = [string]::IsNullOrWhiteSpace($final.Info.Notification)
+                SchedulerIdentical         = ($beforeScheduler -eq $finalScheduler)
+                ActionIdentical            = ($beforeAction -eq $finalAction)
+                EnabledIdentical           = ($beforeInfo.Enabled -eq $final.Info.Enabled)
+                NextRunTimeBefore          = $beforeNextRunTime
+                NextRunTimeAfter           = $final.Info.NextRunTime
+                RollbackAttempted          = $rollbackAttempted
+                RollbackSucceeded          = $rollbackSucceeded
+            }
+        }
+        catch {
+            Write-Warning "Error on $targetText: $($_.Exception.Message)"
+        }
+    }
+
+    Write-Host ""
+    Write-Host "Final report:" -ForegroundColor Cyan
+
+    $report |
+        Format-Table `
+            VM,
+            TaskName,
+            Action,
+            EmailCleared,
+            SchedulerIdentical,
+            ActionIdentical,
+            NextRunTimeBefore,
+            NextRunTimeAfter,
+            RollbackAttempted,
+            RollbackSucceeded `
+            -AutoSize
+}
+finally {
+    if ($connectedByScript -and $null -ne $viServer) {
+        Disconnect-VIServer -Server $viServer -Confirm:$false
+    }
+}
